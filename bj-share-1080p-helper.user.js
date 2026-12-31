@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BJ-Share - Melhor 1080p (MediaInfo Helper)
 // @namespace    https://bj-share.info/
-// @version      3.4.1
+// @version      3.4.2
 // @description  Analisa o MediaInfo das versões 1080p (Filmes e Séries) no BJ-Share, audita filmes semeando/concluídos e automatiza trocas seguras no qBittorrent (Wanbo X5 Pro + som 2.1 + HD 4TB).
 // @author       Antigravity
 // @homepageURL  https://github.com/williammartinscoelho/bj-share-1080p-helper
@@ -1185,6 +1185,12 @@
             }
             .bjs-swap-btn:hover { background: #2ea043; }
             .bjs-swap-btn:disabled { opacity: 0.55; cursor: wait; }
+            .bjs-swap-btn.save { background: #238636; }
+            .bjs-swap-btn.save:hover { background: #2ea043; }
+            .bjs-swap-btn.cost { background: #9e6a03; }
+            .bjs-swap-btn.cost:hover { background: #bb8009; }
+            .bjs-swap-btn.neutral { background: #303846; }
+            .bjs-swap-btn.neutral:hover { background: #3c4657; }
             .bjs-qbit-status {
                 font-size: 11.5px;
                 font-weight: 600;
@@ -1614,6 +1620,7 @@
                 const ctx = resolveSwapContext(tid, gid);
                 if (!ctx || !ctx.targetRow || !ctx.activeRow) return;
 
+                const origLabel = btn.textContent;
                 btn.disabled = true;
                 btn.textContent = '⏳...';
                 try {
@@ -1623,19 +1630,19 @@
                     if (res === 'swapped') {
                         onSwapped(ctx.targetRow, ctx.activeRow, gid);
                     } else {
-                        btn.textContent = '🔄 Trocar';
+                        btn.textContent = origLabel;
                         btn.disabled = false;
                     }
                 } catch (err) {
                     alert(`❌ Erro na troca:\n\n${err.message}`);
-                    btn.textContent = '🔄 Trocar';
+                    btn.textContent = origLabel;
                     btn.disabled = false;
                 }
             });
         });
     }
 
-    function renderSingleRowHtml(r, firstColHtml, isSeries, addedSet = null, hasActiveInGroup = false, swappedSet = null) {
+    function renderSingleRowHtml(r, firstColHtml, isSeries, addedSet = null, activeRow = null, swappedSet = null) {
         const source = extractSourceLabel(r.tagsText);
         const badgesHtml = r.eval.flags.length
             ? `<div class="bjs-table-badges">${r.eval.flags.map((f) => `<span class="bjs-badge ${f.tone || ''}">${escapeHtml(f.label)}</span>`).join('')}</div>`
@@ -1654,8 +1661,17 @@
             qbitBtnHtml = `<button class="bjs-qbit-add-btn added" disabled title="Troca concluída no qBittorrent">✅ Trocado</button>`;
         } else if (isAdded) {
             qbitBtnHtml = `<button class="bjs-qbit-add-btn added" disabled title="Já adicionado no qBittorrent nesta sessão">✅ No qBit</button>`;
-        } else if (hasActiveInGroup) {
-            qbitBtnHtml = `<button class="bjs-swap-btn bjs-ind-swap-btn" data-tid="${r.torrentId}" data-gid="${r.groupId}" title="Trocar o torrent atual no qBittorrent (com confirmação)">🔄 Trocar</button>`;
+        } else if (activeRow) {
+            const diff = (r.sizeGiB != null && activeRow.sizeGiB != null) ? (r.sizeGiB - activeRow.sizeGiB) : null;
+            let variantClass = 'neutral';
+            let label = '🔄 Trocar';
+            if (diff !== null) {
+                const fmt = formatGiBDiff(diff);
+                if (diff < -0.05) variantClass = 'save';
+                else if (diff > 0.05) variantClass = 'cost';
+                label = `🔄 Trocar (${fmt.text})`;
+            }
+            qbitBtnHtml = `<button class="bjs-swap-btn bjs-ind-swap-btn ${variantClass}" data-tid="${r.torrentId}" data-gid="${r.groupId}" title="Trocar o torrent atual no qBittorrent (com confirmação)">${label}</button>`;
         } else {
             qbitBtnHtml = `<button class="bjs-qbit-add-btn" data-tid="${r.torrentId}" data-dl="${escapeHtml(r.downloadUrl)}" title="Adicionar direto no qBittorrent">➕ qBit</button>`;
         }
@@ -1751,7 +1767,7 @@
 
             results.forEach((r, idx) => {
                 const firstCol = `<a class="bjs-jump" data-tid="${r.torrentId}">${r === best ? '🏆' : idx + 1}</a>`;
-                html += renderSingleRowHtml(r, firstCol, isSeries, addedSet, !!activeRow, swappedSet);
+                html += renderSingleRowHtml(r, firstCol, isSeries, addedSet, activeRow, swappedSet);
             });
 
             html += `</tbody></table>`;
@@ -1875,7 +1891,7 @@
                 `;
                 winners.forEach((g) => {
                     const firstCol = `<a class="bjs-jump" data-tid="${g.best.torrentId}">🏆 ${escapeHtml(g.label)}</a>`;
-                    html += renderSingleRowHtml(g.best, firstCol, true, addedSet, !!g.activeRow, swappedSet);
+                    html += renderSingleRowHtml(g.best, firstCol, true, addedSet, g.activeRow, swappedSet);
                 });
                 html += `</tbody></table>`;
             } else {
@@ -1906,7 +1922,7 @@
                     `;
                     g.results.forEach((r, idx) => {
                         const firstCol = `<a class="bjs-jump" data-tid="${r.torrentId}">${r === g.best ? '🏆' : idx + 1}</a>`;
-                        html += renderSingleRowHtml(r, firstCol, true, addedSet, !!g.activeRow, swappedSet);
+                        html += renderSingleRowHtml(r, firstCol, true, addedSet, g.activeRow, swappedSet);
                     });
                     html += `</tbody></table></div>`;
                 });
