@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BJ-Share - Melhor 1080p (MediaInfo Helper)
 // @namespace    https://bj-share.info/
-// @version      3.4.2
+// @version      3.4.3
 // @description  Analisa o MediaInfo das versões 1080p (Filmes e Séries) no BJ-Share, audita filmes semeando/concluídos e automatiza trocas seguras no qBittorrent (Wanbo X5 Pro + som 2.1 + HD 4TB).
 // @author       Antigravity
 // @homepageURL  https://github.com/williammartinscoelho/bj-share-1080p-helper
@@ -14,8 +14,7 @@
 // @match        https://bj-share.info/series.php?id=*
 // @match        https://bj-share.info/series.php?*&id=*
 // @grant        GM_xmlhttpRequest
-// @connect      localhost
-// @connect      127.0.0.1
+// @connect      *
 // ==/UserScript==
 
 (function () {
@@ -1516,20 +1515,58 @@
         } catch (_) { /* ignore */ }
     }
 
-    function buildQbitPathBarHtml(isSeries) {
-        const val = getSavedQbitPath(isSeries);
+    function getSavedQbitUrl() {
+        try {
+            const val = (localStorage.getItem('bjs_qbit_url') || '').trim().replace(/\/+$/, '');
+            return val || CONFIG.QBIT_URL.replace(/\/+$/, '');
+        } catch (_) {
+            return CONFIG.QBIT_URL.replace(/\/+$/, '');
+        }
+    }
+
+    function setSavedQbitUrl(val) {
+        const clean = String(val || '').trim().replace(/\/+$/, '');
+        try {
+            if (clean) localStorage.setItem('bjs_qbit_url', clean);
+            else localStorage.removeItem('bjs_qbit_url');
+        } catch (_) { /* ignore */ }
+    }
+
+    function buildQbitUrlFieldHtml() {
+        const urlVal = getSavedQbitUrl();
+        return `
+            <label>🔌 qBit:</label>
+            <input type="text" class="bjs-qbit-path-input bjs-qbit-url-input" value="${escapeHtml(urlVal)}" placeholder="${escapeHtml(CONFIG.QBIT_URL)}" title="Endereço da Interface Web do qBittorrent salvo apenas neste navegador (não é sobrescrito por atualizações do GitHub)">
+        `;
+    }
+
+    function wireQbitUrlInput(container) {
+        container.querySelectorAll('.bjs-qbit-url-input').forEach((input) => {
+            input.addEventListener('input', () => setSavedQbitUrl(input.value));
+            input.addEventListener('blur', () => {
+                const saved = getSavedQbitUrl();
+                input.value = saved;
+            });
+        });
+    }
+
+    function buildQbitPathBarHtml(isSeries, includePath = true) {
+        const pathHtml = includePath
+            ? `<label for="bjs-qbit-path-input">📁 Pasta qBit:</label>
+               <input type="text" id="bjs-qbit-path-input" class="bjs-qbit-path-input" value="${escapeHtml(getSavedQbitPath(isSeries))}" placeholder="Padrão do qBittorrent (se vazio)">`
+            : '';
         return `
             <div class="bjs-qbit-path-bar">
-                <label for="bjs-qbit-path-input">📁 Pasta qBit:</label>
-                <input type="text" id="bjs-qbit-path-input" class="bjs-qbit-path-input" value="${escapeHtml(val)}" placeholder="Padrão do qBittorrent (se vazio)">
+                ${pathHtml}
+                ${buildQbitUrlFieldHtml()}
             </div>
         `;
     }
 
     function wireQbitPathInput(container, isSeries) {
         const input = container.querySelector('#bjs-qbit-path-input');
-        if (!input) return;
-        input.addEventListener('input', () => setSavedQbitPath(isSeries, input.value));
+        if (input) input.addEventListener('input', () => setSavedQbitPath(isSeries, input.value));
+        wireQbitUrlInput(container);
     }
 
     async function sendTorrentToQbit(torrentId, downloadUrl, savePath) {
@@ -1746,7 +1783,7 @@
         let activeRow = results.find((r) => r.isSeeding || r.isLeeching) || findActiveTorrentOnMoviePage(document);
 
         function renderAnalysisTable() {
-            const pathBar = !activeRow ? buildQbitPathBarHtml(isSeries) : '';
+            const pathBar = buildQbitPathBarHtml(isSeries, !activeRow);
             let html = `
                 ${pathBar}
                 <table class="bjs-table">
@@ -1869,7 +1906,7 @@
                     <button class="bjs-pill ${viewMode === 'winners' ? 'active' : ''}" data-mode="winners">🏆 Só vencedoras (${winners.length})</button>
                     <span class="bjs-hd-summary">💾 Total das vencedoras: <span style="color:#7ee787;">${totalWinnerGiB.toFixed(1).replace('.', ',')} GiB</span>${epSuffix}</span>
                 </div>
-                ${needsPathBar ? buildQbitPathBarHtml(true) : ''}
+                ${buildQbitPathBarHtml(true, needsPathBar)}
             `;
 
             if (viewMode === 'winners') {
@@ -2336,7 +2373,7 @@
                 reject(new Error('GM_xmlhttpRequest indisponível. Atualize o script no Tampermonkey e permita acesso a localhost.'));
                 return;
             }
-            const base = CONFIG.QBIT_URL.replace(/\/+$/, '');
+            const base = getSavedQbitUrl();
             const finalHeaders = Object.assign(
                 { Origin: base, Referer: `${base}/` },
                 headers
@@ -2350,12 +2387,12 @@
                 timeout,
                 onload: (res) => {
                     if (res.status === 401 || res.status === 403) {
-                        reject(new Error(`Acesso negado pelo qBittorrent (HTTP ${res.status}). Ative "Ignorar autenticação para clientes em localhost" ou faça login em ${base}.`));
+                        reject(new Error(`Acesso negado pelo qBittorrent (HTTP ${res.status}). Em Opções → Interface Web, ative "Ignorar autenticação para clientes em localhost" (e, se estiver em outro PC da rede, adicione sua sub-rede na lista de permissões, ex.: 192.168.0.0/24) ou faça login em ${base}.`));
                         return;
                     }
                     resolve(res);
                 },
-                onerror: () => reject(new Error(`Não foi possível conectar ao qBittorrent em ${base}. Verifique se a Interface Web está ativa e se você autorizou o @connect no Tampermonkey.`)),
+                onerror: () => reject(new Error(`Não foi possível conectar ao qBittorrent em ${base}. Verifique se a Interface Web está ativa, se o IP/porta estão corretos e se você autorizou o @connect no Tampermonkey.`)),
                 ontimeout: () => reject(new Error(`Tempo esgotado ao conectar ao qBittorrent em ${base}.`)),
             });
         });
@@ -2735,6 +2772,9 @@
                     <button class="bjs-btn danger" id="bjs-audit-clear-btn">🗑 Limpar cache</button>
                 </div>
             </div>
+            <div class="bjs-qbit-path-bar">
+                ${buildQbitUrlFieldHtml()}
+            </div>
             <div class="bjs-progress-wrap" id="bjs-audit-progress">
                 <div class="bjs-progress-bar-bg"><div class="bjs-progress-bar-fill" id="bjs-audit-bar"></div></div>
                 <div class="bjs-progress-text">
@@ -2745,6 +2785,7 @@
             <div id="bjs-audit-out"></div>
         `;
         table.before(panel);
+        wireQbitUrlInput(panel);
 
         const titleWrap = panel.querySelector('.bjs-hdr > div:first-child');
         const btnAll = panel.querySelector('#bjs-audit-all-btn');
