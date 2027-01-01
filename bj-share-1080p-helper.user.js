@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BJ-Share - Melhor 1080p (MediaInfo Helper)
 // @namespace    https://bj-share.info/
-// @version      3.5.0
+// @version      3.6.0
 // @description  Analisa o MediaInfo das versões 1080p (Filmes e Séries) no BJ-Share, audita filmes semeando/concluídos e automatiza trocas seguras no qBittorrent (Wanbo X5 Pro + som 2.1 + HD 4TB).
 // @author       Antigravity
 // @homepageURL  https://github.com/williammartinscoelho/bj-share-1080p-helper
@@ -1572,14 +1572,29 @@
         wireQbitUrlInput(container);
     }
 
-    async function sendTorrentToQbit(torrentId, downloadUrl, savePath, downloadPath = '') {
+    function buildQbitTags({ codec, source, resolution = '1080p' } = {}) {
+        const tags = [];
+        const c = String(codec || '').trim();
+        if (c && !/^(desconhecido|\?|—|-)$/i.test(c)) tags.push(c);
+
+        let s = String(source || '').trim();
+        if (/^blu[\s._-]?ray\s+remux$/i.test(s)) s = 'Remux';
+        if (s && !/^(desconhecido|\?|—|-)$/i.test(s)) tags.push(s);
+
+        const r = String(resolution || '').trim();
+        if (r && !/^(desconhecido|\?|—|-)$/i.test(r)) tags.push(r);
+
+        return [...new Set(tags)].join(',');
+    }
+
+    async function sendTorrentToQbit(torrentId, downloadUrl, savePath, downloadPath = '', tags = '') {
         const fullUrl = new URL(downloadUrl, location.origin).href;
         const res = await fetch(fullUrl, { credentials: 'same-origin' });
         if (!res.ok) {
             throw new Error(`Falha ao baixar o .torrent do BJ-Share (HTTP ${res.status}).`);
         }
         const buf = await res.arrayBuffer();
-        await qbitAddTorrentBlob(buf, `bjshare-${torrentId}.torrent`, (savePath || '').trim(), '', (downloadPath || '').trim());
+        await qbitAddTorrentBlob(buf, `bjshare-${torrentId}.torrent`, (savePath || '').trim(), '', (downloadPath || '').trim(), tags);
     }
 
     function wireAddToQbitButtons(container, isSeries, addedSet) {
@@ -1596,8 +1611,9 @@
                     ? CONFIG.QBIT_REMUX_SAVE_PATH
                     : (pathInput ? pathInput.value : getSavedQbitPath(isSeries));
                 const downloadPath = isRemuxMovie ? CONFIG.QBIT_REMUX_DOWNLOAD_PATH : '';
+                const tags = btn.dataset.tags || '';
                 try {
-                    await sendTorrentToQbit(tid, btn.dataset.dl, savePath, downloadPath);
+                    await sendTorrentToQbit(tid, btn.dataset.dl, savePath, downloadPath, tags);
                     addedSet.add(tid);
                     btn.textContent = '✅ No qBit';
                     btn.classList.add('added');
@@ -1718,10 +1734,12 @@
             qbitBtnHtml = `<button class="bjs-swap-btn bjs-ind-swap-btn ${variantClass}" data-tid="${r.torrentId}" data-gid="${r.groupId}" title="Trocar o torrent atual no qBittorrent (com confirmação)">${label}</button>`;
         } else {
             const isRemuxMovie = !isSeries && !!(r.eval && r.eval.isRemux);
+            const resolution = (r.mi && r.mi.width >= 3000) || /\b(4k|2160p)\b/i.test(r.tagsText || '') ? '4K' : '1080p';
+            const tags = buildQbitTags({ codec: r.mi ? r.mi.codec : '', source, resolution });
             const titleAttr = isRemuxMovie
-                ? `Adicionar Remux no qBittorrent (incompleto: ${CONFIG.QBIT_REMUX_DOWNLOAD_PATH} → final: ${CONFIG.QBIT_REMUX_SAVE_PATH})`
-                : 'Adicionar direto no qBittorrent';
-            qbitBtnHtml = `<button class="bjs-qbit-add-btn" data-tid="${r.torrentId}" data-dl="${escapeHtml(r.downloadUrl)}"${isRemuxMovie ? ' data-remux="1"' : ''} title="${escapeHtml(titleAttr)}">➕ qBit</button>`;
+                ? `Adicionar Remux no qBittorrent (incompleto: ${CONFIG.QBIT_REMUX_DOWNLOAD_PATH} → final: ${CONFIG.QBIT_REMUX_SAVE_PATH})${tags ? ` | Tags: ${tags}` : ''}`
+                : `Adicionar direto no qBittorrent${tags ? ` | Tags: ${tags}` : ''}`;
+            qbitBtnHtml = `<button class="bjs-qbit-add-btn" data-tid="${r.torrentId}" data-dl="${escapeHtml(r.downloadUrl)}" data-tags="${escapeHtml(tags)}"${isRemuxMovie ? ' data-remux="1"' : ''} title="${escapeHtml(titleAttr)}">➕ qBit</button>`;
         }
         return `
             <tr>
@@ -2434,7 +2452,7 @@
         }
     }
 
-    async function qbitAddTorrentBlob(arrayBuffer, fileName, savePath, category, downloadPath = '') {
+    async function qbitAddTorrentBlob(arrayBuffer, fileName, savePath, category, downloadPath = '', tags = '') {
         const bytes = new Uint8Array(arrayBuffer);
         // Todo arquivo .torrent válido (bencoded dict) começa com 0x64 ('d')
         if (!bytes.length || bytes[0] !== 0x64) {
@@ -2450,6 +2468,7 @@
         }
         if (savePath) form.append('savepath', savePath);
         if (category) form.append('category', category);
+        if (tags) form.append('tags', tags);
 
         const res = await qbitRequest({
             method: 'POST',
@@ -2724,9 +2743,14 @@
         const savePath = oldTorrent.save_path || CONFIG.QBIT_DEFAULT_SAVE_PATH;
         const category = oldTorrent.category || '';
         const newFileName = `bjshare-${entry.best.torrentId}.torrent`;
+        const tags = buildQbitTags({
+            codec: entry.best.codec,
+            source: entry.best.source,
+            resolution: '1080p',
+        });
         let addResult;
         try {
-            addResult = await qbitAddTorrentBlob(buf, newFileName, savePath, category);
+            addResult = await qbitAddTorrentBlob(buf, newFileName, savePath, category, '', tags);
         } catch (err) {
             throw new Error(`${err.message} O torrent antigo NÃO foi removido.`);
         }
