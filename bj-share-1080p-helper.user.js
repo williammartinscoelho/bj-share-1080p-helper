@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BJ-Share - Melhor 1080p (MediaInfo Helper)
 // @namespace    https://bj-share.info/
-// @version      3.4.3
+// @version      3.5.0
 // @description  Analisa o MediaInfo das versões 1080p (Filmes e Séries) no BJ-Share, audita filmes semeando/concluídos e automatiza trocas seguras no qBittorrent (Wanbo X5 Pro + som 2.1 + HD 4TB).
 // @author       Antigravity
 // @homepageURL  https://github.com/williammartinscoelho/bj-share-1080p-helper
@@ -54,6 +54,9 @@
         QBIT_URL: 'http://localhost:58080',
         QBIT_DEFAULT_SAVE_PATH: 'D:\\Filmes',
         QBIT_DEFAULT_SERIES_SAVE_PATH: 'D:\\Séries',
+        // Pastas específicas apenas para ADIÇÃO de novos filmes 1080p Remux (não afeta trocas)
+        QBIT_REMUX_DOWNLOAD_PATH: 'C:\\Users\\Itautec\\Downloads\\Baixando Remux',
+        QBIT_REMUX_SAVE_PATH: 'H:\\Filmes 1080p Remux',
     };
     // =========================================================
 
@@ -1569,14 +1572,14 @@
         wireQbitUrlInput(container);
     }
 
-    async function sendTorrentToQbit(torrentId, downloadUrl, savePath) {
+    async function sendTorrentToQbit(torrentId, downloadUrl, savePath, downloadPath = '') {
         const fullUrl = new URL(downloadUrl, location.origin).href;
         const res = await fetch(fullUrl, { credentials: 'same-origin' });
         if (!res.ok) {
             throw new Error(`Falha ao baixar o .torrent do BJ-Share (HTTP ${res.status}).`);
         }
         const buf = await res.arrayBuffer();
-        await qbitAddTorrentBlob(buf, `bjshare-${torrentId}.torrent`, (savePath || '').trim(), '');
+        await qbitAddTorrentBlob(buf, `bjshare-${torrentId}.torrent`, (savePath || '').trim(), '', (downloadPath || '').trim());
     }
 
     function wireAddToQbitButtons(container, isSeries, addedSet) {
@@ -1588,9 +1591,13 @@
                 btn.disabled = true;
                 btn.textContent = '⏳...';
                 const pathInput = container.querySelector('#bjs-qbit-path-input');
-                const savePath = pathInput ? pathInput.value : getSavedQbitPath(isSeries);
+                const isRemuxMovie = !isSeries && btn.dataset.remux === '1';
+                const savePath = isRemuxMovie
+                    ? CONFIG.QBIT_REMUX_SAVE_PATH
+                    : (pathInput ? pathInput.value : getSavedQbitPath(isSeries));
+                const downloadPath = isRemuxMovie ? CONFIG.QBIT_REMUX_DOWNLOAD_PATH : '';
                 try {
-                    await sendTorrentToQbit(tid, btn.dataset.dl, savePath);
+                    await sendTorrentToQbit(tid, btn.dataset.dl, savePath, downloadPath);
                     addedSet.add(tid);
                     btn.textContent = '✅ No qBit';
                     btn.classList.add('added');
@@ -1710,7 +1717,11 @@
             }
             qbitBtnHtml = `<button class="bjs-swap-btn bjs-ind-swap-btn ${variantClass}" data-tid="${r.torrentId}" data-gid="${r.groupId}" title="Trocar o torrent atual no qBittorrent (com confirmação)">${label}</button>`;
         } else {
-            qbitBtnHtml = `<button class="bjs-qbit-add-btn" data-tid="${r.torrentId}" data-dl="${escapeHtml(r.downloadUrl)}" title="Adicionar direto no qBittorrent">➕ qBit</button>`;
+            const isRemuxMovie = !isSeries && !!(r.eval && r.eval.isRemux);
+            const titleAttr = isRemuxMovie
+                ? `Adicionar Remux no qBittorrent (incompleto: ${CONFIG.QBIT_REMUX_DOWNLOAD_PATH} → final: ${CONFIG.QBIT_REMUX_SAVE_PATH})`
+                : 'Adicionar direto no qBittorrent';
+            qbitBtnHtml = `<button class="bjs-qbit-add-btn" data-tid="${r.torrentId}" data-dl="${escapeHtml(r.downloadUrl)}"${isRemuxMovie ? ' data-remux="1"' : ''} title="${escapeHtml(titleAttr)}">➕ qBit</button>`;
         }
         return `
             <tr>
@@ -2423,7 +2434,7 @@
         }
     }
 
-    async function qbitAddTorrentBlob(arrayBuffer, fileName, savePath, category) {
+    async function qbitAddTorrentBlob(arrayBuffer, fileName, savePath, category, downloadPath = '') {
         const bytes = new Uint8Array(arrayBuffer);
         // Todo arquivo .torrent válido (bencoded dict) começa com 0x64 ('d')
         if (!bytes.length || bytes[0] !== 0x64) {
@@ -2432,6 +2443,11 @@
         const form = new FormData();
         const safeName = (fileName || 'release.torrent').replace(/[\\/:*?"<>|]/g, '_');
         form.append('torrents', new Blob([bytes], { type: 'application/x-bittorrent' }), safeName);
+        if (downloadPath) {
+            form.append('autoTMM', 'false');
+            form.append('useDownloadPath', 'true');
+            form.append('downloadPath', downloadPath);
+        }
         if (savePath) form.append('savepath', savePath);
         if (category) form.append('category', category);
 
