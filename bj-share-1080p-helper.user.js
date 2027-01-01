@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BJ-Share - Melhor 1080p (MediaInfo Helper)
 // @namespace    https://bj-share.info/
-// @version      3.6.0
+// @version      3.6.1
 // @description  Analisa o MediaInfo das versões 1080p (Filmes e Séries) no BJ-Share, audita filmes semeando/concluídos e automatiza trocas seguras no qBittorrent (Wanbo X5 Pro + som 2.1 + HD 4TB).
 // @author       Antigravity
 // @homepageURL  https://github.com/williammartinscoelho/bj-share-1080p-helper
@@ -446,7 +446,7 @@
 
     function isSeriesMoviePage(rootDoc = document) {
         return !!rootDoc.querySelector(
-            'tr.season_header, div.main_column a[href*="series.php?id="], div.sidebar a[href*="filter_cat%5b2%5d=2"], div.sidebar a[href*="filter_cat%5B2%5D=2"]'
+            'tr.season_header, table#torrent_details a[href*="series.php?id="], div.sidebar a[href*="filter_cat%5b2%5d=2"], div.sidebar a[href*="filter_cat%5B2%5D=2"]'
         );
     }
 
