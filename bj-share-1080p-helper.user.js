@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BJ-Share - Melhor 1080p (MediaInfo Helper)
 // @namespace    https://bj-share.info/
-// @version      3.6.1
+// @version      3.7.0
 // @description  Analisa o MediaInfo das versões 1080p (Filmes e Séries) no BJ-Share, audita filmes semeando/concluídos e automatiza trocas seguras no qBittorrent (Wanbo X5 Pro + som 2.1 + HD 4TB).
 // @author       Antigravity
 // @homepageURL  https://github.com/williammartinscoelho/bj-share-1080p-helper
@@ -9,6 +9,8 @@
 // @downloadURL  https://raw.githubusercontent.com/williammartinscoelho/bj-share-1080p-helper/main/bj-share-1080p-helper.user.js
 // @match        https://bj-share.info/torrents.php?id=*
 // @match        https://bj-share.info/torrents.php?*&id=*
+// @match        https://bj-share.info/torrents.php?torrentid=*
+// @match        https://bj-share.info/torrents.php?*&torrentid=*
 // @match        https://bj-share.info/torrents.php?*type=seeding*
 // @match        https://bj-share.info/torrents.php?*type=snatched*
 // @match        https://bj-share.info/series.php?id=*
@@ -62,6 +64,30 @@
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+    async function fetchTextWithRetry(url, { retries = 1, retryDelayMs = 2500 } = {}) {
+        let lastErr = null;
+        for (let attempt = 0; attempt <= retries; attempt++) {
+            try {
+                const res = await fetch(url, { credentials: 'same-origin' });
+                if (res.ok) return await res.text();
+                const isTransient = res.status === 429 || (res.status >= 500 && res.status <= 599);
+                if (!isTransient || attempt >= retries) {
+                    throw new Error(`HTTP ${res.status}`);
+                }
+                const retryAfterSec = parseInt(res.headers.get('Retry-After') || '', 10);
+                const waitMs = (!Number.isNaN(retryAfterSec) && retryAfterSec > 0)
+                    ? Math.min(retryAfterSec * 1000, 10000)
+                    : retryDelayMs;
+                await sleep(waitMs);
+            } catch (err) {
+                lastErr = err;
+                if (attempt >= retries || (err && /^HTTP \d+$/.test(err.message))) throw err;
+                await sleep(retryDelayMs);
+            }
+        }
+        throw lastErr || new Error('Falha na requisição.');
+    }
+
     function parseSizeToGiB(sizeText) {
         const m = sizeText.replace(',', '.').match(/([\d.]+)\s*(TiB|TB|GiB|GB|MiB|MB)/i);
         if (!m) return null;
@@ -79,7 +105,7 @@
     function parseBitrateToMbps(rawLine) {
         if (!rawLine) return null;
         // Remove espaços usados como separador de milhar pelo MediaInfo (ex: "9 376 kb/s" -> "9376 kb/s")
-        const cleaned = rawLine.replace(/(\d)\s+(\d{3})/g, '$1$2').replace(',', '.');
+        const cleaned = rawLine.replace(/(\d)\s+(?=\d{3}\b)/g, '$1').replace(',', '.');
         const m = cleaned.match(/([\d.]+)\s*(Mb\/s|Mbps|kb\/s|kbps)/i);
         if (!m) return null;
         const val = parseFloat(m[1]);
@@ -147,13 +173,14 @@
             info.imaxLabel = hasOpenMatte ? 'Open Matte' : 'IMAX';
         }
 
-        // Divide o MediaInfo em blocos separados por cabeçalhos padrão (aceita Video, Video #1, Vídeo, etc.)
-        const sections = rawText.split(/\r?\n(?=(?:General|Geral|Video|Vídeo|Audio|Áudio|Text|Menu)\b)/i);
+        // Divide o MediaInfo em blocos separados por cabeçalhos padrão (aceita Video, Video #1, Vídeo, Texto, etc.)
+        const sections = rawText.split(/\r?\n(?=(?:General|Geral|Video|Vídeo|Audio|Áudio|Text|Texto|Menu|Chapters|Capítulos)\b)/i);
         let overallBitrateMbps = null;
         let totalAudioBitrateMbps = 0;
+        let parsedMainVideo = false;
 
         for (const sec of sections) {
-            const headerMatch = sec.match(/^(General|Geral|Video|Vídeo|Audio|Áudio|Text|Menu)/i);
+            const headerMatch = sec.match(/^(General|Geral|Video|Vídeo|Audio|Áudio|Text|Texto|Menu|Chapters|Capítulos)/i);
             if (!headerMatch) continue;
             const type = headerMatch[1].toLowerCase();
 
@@ -170,6 +197,13 @@
             }
 
             if (type === 'video' || type === 'vídeo') {
+                // Evita que um 2º fluxo de vídeo (ex.: capa MJPEG ou camada auxiliar DV) sobrescreva o vídeo principal
+                if (parsedMainVideo) {
+                    if (/dolby vision|dvhe|hdr10|hdr format|formato hdr/i.test(sec)) info.hdr = true;
+                    continue;
+                }
+                parsedMainVideo = true;
+
                 const lines = sec.split(/\r?\n/);
                 let foundFormat = '';
                 let foundWritingLib = '';
@@ -238,11 +272,13 @@
             if (type === 'audio' || type === 'áudio') {
                 info.audioCount++;
                 const fmtMatch = sec.match(/^\s*(?:Format|Formato)\s*:\s*(.+)$/im);
+                const commMatch = sec.match(/^\s*(?:Commercial name|Nome comercial|Format profile|Perfil do formato)\s*:\s*(.+)$/im);
                 const langMatch = sec.match(/^\s*(?:Language|Idioma)\s*:\s*(.+)$/im);
                 const brMatch = sec.match(/^\s*(?:Bit rate|Taxa de bits)\s*:\s*(.+)$/im);
                 const compMatch = sec.match(/^\s*(?:Compression mode|Modo de compressão)\s*:\s*(.+)$/im);
 
                 const fmt = fmtMatch ? fmtMatch[1].trim() : '?';
+                const fmtCombined = `${fmt} ${commMatch ? commMatch[1] : ''}`;
                 const lang = langMatch ? langMatch[1].trim().slice(0, 12) : '';
                 const br = brMatch ? brMatch[1].trim() : '';
                 if (br) {
@@ -250,7 +286,7 @@
                     if (aMbps !== null) totalAudioBitrateMbps += aMbps;
                 }
 
-                if (/truehd|dts[\s-]*hd|dts[\s-]*xll|mlp|flac|pcm/i.test(fmt) || /lossless/i.test(compMatch?.[1] || '')) {
+                if (/truehd|dts[\s-]*hd|dts[\s-]*xll|mlp|flac|pcm/i.test(fmtCombined) || /lossless|sem perdas/i.test(compMatch?.[1] || '')) {
                     info.audioLossless = true;
                 }
                 info.audioSummary.push(`${lang ? lang + ' ' : ''}${fmt}${br ? ' ' + br : ''}`.trim());
@@ -459,7 +495,10 @@
     function collect1080pRows(rootDoc = document) {
         const rows = [];
         const isSeries = isSeriesMoviePage(rootDoc);
-        const tables = rootDoc.querySelectorAll('div.main_column table');
+        const matchedTables = rootDoc.querySelectorAll('div.main_column table.torrent_table');
+        const tables = matchedTables.length
+            ? matchedTables
+            : rootDoc.querySelectorAll('div.main_column table:not(.forum_post)');
 
         for (const table of tables) {
             let currentAudio = 'Torrents';
@@ -774,14 +813,20 @@
 
     function countVideoFilesInDoc(doc, torrentId) {
         const rows = doc.querySelectorAll(`#files_${torrentId} table.filelist_table tr`);
-        let count = 0;
+        const videos = [];
         rows.forEach((tr) => {
-            const firstTd = tr.querySelector('td');
-            if (!firstTd) return;
-            const txt = firstTd.textContent.trim();
-            if (/\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$/i.test(txt)) count++;
+            const tds = tr.querySelectorAll('td');
+            if (!tds.length) return;
+            const txt = tds[0].textContent.trim();
+            if (!/\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$/i.test(txt)) return;
+            if (/\bsample\b/i.test(txt)) return;
+            const sizeGiB = tds[1] ? parseSizeToGiB(tds[1].textContent.trim()) : null;
+            videos.push({ sizeGiB });
         });
-        return count;
+        if (videos.length <= 1) return videos.length;
+        // Se houver vídeos reais (>= ~80 MiB), ignora clipes/extras curtos na contagem de episódios
+        const substantial = videos.filter((v) => v.sizeGiB === null || v.sizeGiB >= 0.08);
+        return substantial.length > 0 ? substantial.length : videos.length;
     }
 
     function extractMediaInfoFromDoc(doc, torrentId) {
@@ -856,7 +901,7 @@
     }
 
     async function fetchMediaInfo(item) {
-        const cacheKey = `bjs_mi_v3_${item.torrentId}`;
+        const cacheKey = `bjs_mi_v4_${item.torrentId}`;
         try {
             const cached = sessionStorage.getItem(cacheKey);
             if (cached) {
@@ -868,9 +913,7 @@
         } catch (_) { /* ignore */ }
 
         const url = `/ajax.php?action=torrent_content&torrentid=${item.torrentId}&groupid=${item.groupId}`;
-        const res = await fetch(url, { credentials: 'same-origin' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const html = await res.text();
+        const html = await fetchTextWithRetry(url, { retries: 1, retryDelayMs: 1800 });
 
         const doc = new DOMParser().parseFromString(html, 'text/html');
         const mi = extractMediaInfoFromDoc(doc, item.torrentId);
@@ -885,7 +928,8 @@
         const style = document.createElement('style');
         style.id = 'bjs-1080p-helper-style';
         style.textContent = `
-            #bjs-helper-panel {
+            #bjs-helper-panel,
+            #bjs-audit-panel {
                 background: #1d2229;
                 color: #e6edf3;
                 border: 1px solid #303846;
@@ -896,52 +940,64 @@
                 font-size: 12.5px;
                 line-height: 1.45;
             }
-            #bjs-helper-panel .bjs-hdr {
+            #bjs-helper-panel .bjs-hdr,
+            #bjs-audit-panel .bjs-hdr {
                 display: flex;
                 align-items: center;
                 justify-content: space-between;
                 gap: 10px;
                 flex-wrap: wrap;
             }
-            #bjs-helper-panel button.bjs-btn {
+            #bjs-helper-panel button.bjs-btn,
+            #bjs-audit-panel button.bjs-btn {
                 background: #238636;
                 color: #fff;
                 border: 1px solid rgba(255,255,255,0.12);
                 border-radius: 5px;
-                padding: 6px 12px;
+                padding: 6px 11px;
                 font-size: 12px;
                 font-weight: 600;
                 cursor: pointer;
+                white-space: nowrap;
             }
-            #bjs-helper-panel button.bjs-btn:hover { background: #2ea043; }
-            #bjs-helper-panel button.bjs-btn:disabled { opacity: 0.6; cursor: wait; }
-            #bjs-helper-panel .bjs-table {
+            #bjs-helper-panel button.bjs-btn:hover,
+            #bjs-audit-panel button.bjs-btn:hover { background: #2ea043; }
+            #bjs-helper-panel button.bjs-btn:disabled,
+            #bjs-audit-panel button.bjs-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+            #bjs-helper-panel .bjs-table,
+            #bjs-audit-panel .bjs-table {
                 width: 100%;
                 border-collapse: collapse;
                 margin-top: 10px;
                 font-size: 12px;
             }
             #bjs-helper-panel .bjs-table th,
-            #bjs-helper-panel .bjs-table td {
-                padding: 5px 6px;
+            #bjs-helper-panel .bjs-table td,
+            #bjs-audit-panel .bjs-table th,
+            #bjs-audit-panel .bjs-table td {
+                padding: 5px 7px;
                 border-bottom: 1px solid #2d3440;
                 text-align: left;
             }
-            #bjs-helper-panel .bjs-table th { color: #9da7b3; font-weight: 600; }
+            #bjs-audit-panel .bjs-table td { vertical-align: top; }
+            #bjs-helper-panel .bjs-table th,
+            #bjs-audit-panel .bjs-table th { color: #9da7b3; font-weight: 600; }
             #bjs-helper-panel a.bjs-jump { color: #58a6ff; text-decoration: none; cursor: pointer; }
             #bjs-helper-panel a.bjs-jump:hover { text-decoration: underline; }
-            #bjs-helper-panel a.bjs-dl-btn {
+            #bjs-helper-panel a.bjs-dl-btn,
+            #bjs-audit-panel a.bjs-dl-btn {
                 display: inline-block;
                 background: #1f6feb;
                 color: #fff;
                 text-decoration: none;
-                padding: 2px 8px;
+                padding: 3px 8px;
                 border-radius: 4px;
                 font-size: 11px;
                 font-weight: 600;
                 white-space: nowrap;
             }
-            #bjs-helper-panel a.bjs-dl-btn:hover { background: #388bfd; text-decoration: none; }
+            #bjs-helper-panel a.bjs-dl-btn:hover,
+            #bjs-audit-panel a.bjs-dl-btn:hover { background: #388bfd; text-decoration: none; }
             .bjs-table-badges {
                 display: flex;
                 flex-wrap: wrap;
@@ -1017,43 +1073,12 @@
             tr.bjs-row-best { outline: 2px solid #2ea043; background: rgba(46, 160, 67, 0.10) !important; }
 
             /* ===== Painel de Auditoria em Lote (Semeando / Concluídos) ===== */
-            #bjs-audit-panel {
-                background: #1d2229;
-                color: #e6edf3;
-                border: 1px solid #303846;
-                border-radius: 6px;
-                padding: 12px 14px;
-                margin: 10px 0 14px 0;
-                font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-                font-size: 12.5px;
-                line-height: 1.45;
-            }
-            #bjs-audit-panel .bjs-hdr {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                gap: 10px;
-                flex-wrap: wrap;
-            }
             #bjs-audit-panel .bjs-actions {
                 display: flex;
                 align-items: center;
                 gap: 6px;
                 flex-wrap: wrap;
             }
-            #bjs-audit-panel button.bjs-btn {
-                background: #238636;
-                color: #fff;
-                border: 1px solid rgba(255,255,255,0.12);
-                border-radius: 5px;
-                padding: 6px 11px;
-                font-size: 12px;
-                font-weight: 600;
-                cursor: pointer;
-                white-space: nowrap;
-            }
-            #bjs-audit-panel button.bjs-btn:hover { background: #2ea043; }
-            #bjs-audit-panel button.bjs-btn:disabled { opacity: 0.55; cursor: not-allowed; }
             #bjs-audit-panel button.bjs-btn.secondary { background: #303846; }
             #bjs-audit-panel button.bjs-btn.secondary:hover { background: #3c4657; }
             #bjs-audit-panel button.bjs-btn.warn { background: #9e6a03; }
@@ -1122,34 +1147,8 @@
             }
             .bjs-hd-save { color: #7ee787; }
             .bjs-hd-cost { color: #f2cc60; }
-            #bjs-audit-panel .bjs-table {
-                width: 100%;
-                border-collapse: collapse;
-                margin-top: 10px;
-                font-size: 12px;
-            }
-            #bjs-audit-panel .bjs-table th,
-            #bjs-audit-panel .bjs-table td {
-                padding: 6px 7px;
-                border-bottom: 1px solid #2d3440;
-                text-align: left;
-                vertical-align: top;
-            }
-            #bjs-audit-panel .bjs-table th { color: #9da7b3; font-weight: 600; }
             #bjs-audit-panel a.bjs-movie-link { color: #58a6ff; text-decoration: none; font-weight: 600; }
             #bjs-audit-panel a.bjs-movie-link:hover { text-decoration: underline; }
-            #bjs-audit-panel a.bjs-dl-btn {
-                display: inline-block;
-                background: #1f6feb;
-                color: #fff;
-                text-decoration: none;
-                padding: 3px 8px;
-                border-radius: 4px;
-                font-size: 11px;
-                font-weight: 600;
-                white-space: nowrap;
-            }
-            #bjs-audit-panel a.bjs-dl-btn:hover { background: #388bfd; text-decoration: none; }
             .bjs-copy-btn {
                 background: transparent;
                 border: 1px solid #3c4657;
@@ -1518,17 +1517,24 @@
         } catch (_) { /* ignore */ }
     }
 
+    function normalizeQbitUrl(val) {
+        let clean = String(val || '').trim().replace(/\/+$/, '');
+        if (!clean) return '';
+        if (!/^https?:\/\//i.test(clean)) clean = `http://${clean}`;
+        return clean;
+    }
+
     function getSavedQbitUrl() {
         try {
-            const val = (localStorage.getItem('bjs_qbit_url') || '').trim().replace(/\/+$/, '');
-            return val || CONFIG.QBIT_URL.replace(/\/+$/, '');
+            const val = normalizeQbitUrl(localStorage.getItem('bjs_qbit_url'));
+            return val || normalizeQbitUrl(CONFIG.QBIT_URL);
         } catch (_) {
-            return CONFIG.QBIT_URL.replace(/\/+$/, '');
+            return normalizeQbitUrl(CONFIG.QBIT_URL);
         }
     }
 
     function setSavedQbitUrl(val) {
-        const clean = String(val || '').trim().replace(/\/+$/, '');
+        const clean = normalizeQbitUrl(val);
         try {
             if (clean) localStorage.setItem('bjs_qbit_url', clean);
             else localStorage.removeItem('bjs_qbit_url');
@@ -1644,7 +1650,15 @@
         return { title, year };
     }
 
-    function buildSwapEntryForRow(targetRow, activeRow, groupLabel = '') {
+    function extractSeasonNumber(text) {
+        const s = String(text || '');
+        const m = s.match(/\bs\s*0*(\d{1,2})(?:e\d+)?\b/i)
+            || s.match(/\b(?:season|temporada)\s*0*(\d{1,2})\b/i)
+            || s.match(/\b0*(\d{1,2})[aª°]?\s*temporada\b/i);
+        return m ? parseInt(m[1], 10) : null;
+    }
+
+    function buildSwapEntryForRow(targetRow, activeRow, groupLabel = '', isSeries = false) {
         const { title: baseTitle, year } = getPageCleanTitle();
         const current = (activeRow && activeRow.mi)
             ? compactRelease(activeRow, false)
@@ -1662,10 +1676,15 @@
                 flags: [],
                 fileName: '',
             };
+        const seasonNum = isSeries
+            ? (extractSeasonNumber(groupLabel) || extractSeasonNumber(activeRow?.tagsText) || extractSeasonNumber(targetRow?.tagsText) || extractSeasonNumber(baseTitle))
+            : null;
         return {
             groupId: targetRow.groupId,
             title: groupLabel ? `${baseTitle} — ${groupLabel}` : baseTitle,
             year,
+            isSeries: !!isSeries,
+            seasonNum,
             current,
             best: compactRelease(targetRow, true),
         };
@@ -1685,7 +1704,7 @@
                 btn.textContent = '⏳...';
                 try {
                     const qbitTorrents = await qbitGetTorrents();
-                    const entry = buildSwapEntryForRow(ctx.targetRow, ctx.activeRow, ctx.groupLabel || '');
+                    const entry = buildSwapEntryForRow(ctx.targetRow, ctx.activeRow, ctx.groupLabel || '', !!ctx.isSeries);
                     const res = await swapEntryInQbit(entry, qbitTorrents, { index: 1, total: 1 });
                     if (res === 'swapped') {
                         onSwapped(ctx.targetRow, ctx.activeRow, gid);
@@ -1753,7 +1772,7 @@
                 <td>
                     <div class="bjs-audit-actions-cell">
                         ${qbitBtnHtml}
-                        <a class="bjs-dl-btn" href="${r.downloadUrl}" title="Baixar .torrent #${r.torrentId}">⬇ .torrent</a>
+                        <a class="bjs-dl-btn" href="${escapeHtml(r.downloadUrl)}" title="Baixar .torrent #${r.torrentId}">⬇ .torrent</a>
                     </div>
                 </td>
             </tr>
@@ -1769,7 +1788,7 @@
         });
     }
 
-    async function runAnalysis(rows, panel, isSeries = false) {
+    async function runAnalysis(rows, panel, isSeries = false, addedSet = new Set(), swappedSet = new Set()) {
         const btn = panel.querySelector('#bjs-run-btn');
         const out = panel.querySelector('#bjs-helper-out');
         btn.disabled = true;
@@ -1807,9 +1826,9 @@
         document.querySelectorAll('tr.bjs-row-best').forEach((tr) => tr.classList.remove('bjs-row-best'));
         results.forEach((r) => r.tr.classList.toggle('bjs-row-best', r === best));
 
-        const addedSet = new Set();
-        const swappedSet = new Set();
-        let activeRow = results.find((r) => r.isSeeding || r.isLeeching) || findActiveTorrentOnMoviePage(document);
+        let activeRow = swappedSet.size > 0
+            ? null
+            : (results.find((r) => r.isSeeding || r.isLeeching) || findActiveTorrentOnMoviePage(document));
 
         function renderAnalysisTable() {
             const pathBar = buildQbitPathBarHtml(isSeries, !activeRow);
@@ -1847,6 +1866,7 @@
                     targetRow: results.find((r) => r.torrentId === tid),
                     activeRow,
                     groupLabel: '',
+                    isSeries,
                 }),
                 (targetRow, oldActive) => {
                     swappedSet.add(targetRow.torrentId);
@@ -1876,8 +1896,10 @@
         const panel = buildPanel(rows, isSeries);
         if (!panel) return;
 
-        panel.querySelector('#bjs-run-btn').addEventListener('click', () => runAnalysis(rows, panel, isSeries));
-        if (CONFIG.AUTO_ANALYZE) runAnalysis(rows, panel, isSeries);
+        const addedSet = new Set();
+        const swappedSet = new Set();
+        panel.querySelector('#bjs-run-btn').addEventListener('click', () => runAnalysis(rows, panel, isSeries, addedSet, swappedSet));
+        if (CONFIG.AUTO_ANALYZE) runAnalysis(rows, panel, isSeries, addedSet, swappedSet);
     }
 
     function initSeriesHubMode() {
@@ -1889,8 +1911,9 @@
         if (!mainCol) return;
 
         const totalRows = groups.reduce((acc, g) => acc + g.rows.length, 0);
-        const seedingNote = hasAnySeedingOnPage()
-            ? ' • <span style="color:#7ee787;">🌱 Semeando na página (bônus de seeders desativado)</span>'
+        const seedingGroupsCount = groups.filter((g) => !!(g.hubActiveTorrent?.isSeeding || g.rows.some((r) => r.isSeeding))).length;
+        const seedingNote = seedingGroupsCount > 0
+            ? ` • <span style="color:#7ee787;">🌱 ${seedingGroupsCount} temporada(s) semeando (bônus de seeders desativado só nelas)</span>`
             : '';
 
         const panel = document.createElement('div');
@@ -2007,6 +2030,7 @@
                         targetRow: grp.results.find((r) => r.torrentId === tid),
                         activeRow: grp.activeRow,
                         groupLabel: grp.label,
+                        isSeries: true,
                     };
                 },
                 (targetRow, oldActive, gid) => {
@@ -2035,12 +2059,12 @@
 
         async function runAllSeasonsAnalysis() {
             btn.disabled = true;
-            const pageHasSeeding = hasAnySeedingOnPage(document);
             let done = 0;
             analyzedGroups = [];
             document.querySelectorAll('tr.bjs-row-best').forEach((tr) => tr.classList.remove('bjs-row-best'));
 
             for (const g of groups) {
+                const groupHasSeeding = !!(g.hubActiveTorrent?.isSeeding || g.rows.some((r) => r.isSeeding));
                 const results = [];
                 for (let i = 0; i < g.rows.length; i += CONFIG.CONCURRENCY) {
                     const batch = g.rows.slice(i, i + CONFIG.CONCURRENCY);
@@ -2051,7 +2075,7 @@
                             item.mi = parseMediaInfo('');
                             item.fetchError = err.message;
                         }
-                        item.eval = scoreRelease(item, pageHasSeeding, true);
+                        item.eval = scoreRelease(item, groupHasSeeding, true);
                         results.push(item);
                         done++;
                         btn.textContent = `⏳ Lendo ${done}/${totalRows}...`;
@@ -2061,7 +2085,10 @@
 
                 const best = pickBestRelease(results);
                 if (best) best.tr.classList.add('bjs-row-best');
-                const activeRow = results.find((r) => r.isSeeding || r.isLeeching) || g.hubActiveTorrent || null;
+                const alreadySwappedGroup = results.some((r) => swappedSet.has(r.torrentId));
+                const activeRow = alreadySwappedGroup
+                    ? null
+                    : (results.find((r) => r.isSeeding || r.isLeeching) || g.hubActiveTorrent || null);
                 analyzedGroups.push({ groupId: g.groupId, label: g.label, results, best, activeRow });
                 renderSeriesResults();
             }
@@ -2175,9 +2202,7 @@
                 if (onProgress) onProgress(`Lendo listagem — página ${p}/${maxPage}...`);
                 const pageUrl = new URL(location.href);
                 pageUrl.searchParams.set('page', String(p));
-                const res = await fetch(pageUrl.pathname + pageUrl.search, { credentials: 'same-origin' });
-                if (!res.ok) throw new Error(`HTTP ${res.status} ao ler página ${p}`);
-                const html = await res.text();
+                const html = await fetchTextWithRetry(pageUrl.pathname + pageUrl.search, { retries: 1, retryDelayMs: 2500 });
                 const doc = new DOMParser().parseFromString(html, 'text/html');
                 allEntries = allEntries.concat(parseSeedingListDoc(doc));
             }
@@ -2216,9 +2241,11 @@
 
     function compactRelease(r, includeDownloadUrl) {
         if (!r) return null;
+        const resolution = (r.mi && r.mi.width >= 3000) || /\b(4k|2160p)\b/i.test(r.tagsText || '') ? '4K' : '1080p';
         const out = {
             torrentId: r.torrentId,
             source: extractSourceLabel(r.tagsText),
+            resolution,
             sizeText: r.sizeText,
             sizeGiB: r.sizeGiB,
             codec: r.mi ? r.mi.codec : '?',
@@ -2241,9 +2268,7 @@
             return { entry: cache[cacheKey], fromCache: true };
         }
 
-        const res = await fetch(`/torrents.php?id=${movie.groupId}`, { credentials: 'same-origin' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const html = await res.text();
+        const html = await fetchTextWithRetry(`/torrents.php?id=${movie.groupId}`, { retries: 1, retryDelayMs: 2500 });
         const doc = new DOMParser().parseFromString(html, 'text/html');
 
         const rows1080p = collect1080pRows(doc);
@@ -2335,6 +2360,12 @@
             best: bestObj,
         };
 
+        // Remove chaves antigas do mesmo filme/aba para evitar duplicatas após trocas
+        for (const [k, v] of Object.entries(cache)) {
+            if (k !== cacheKey && v && v.groupId === movie.groupId && (!v.listType || v.listType === entry.listType)) {
+                delete cache[k];
+            }
+        }
         cache[cacheKey] = entry;
         saveAuditCache(cache);
         return { entry, fromCache: false };
@@ -2430,7 +2461,13 @@
     async function qbitGetTorrents() {
         const res = await qbitRequest({ path: '/api/v2/torrents/info' });
         if (res.status !== 200) throw new Error(`Erro ao listar torrents no qBittorrent (HTTP ${res.status}).`);
-        return JSON.parse(res.responseText);
+        try {
+            const parsed = JSON.parse(res.responseText);
+            if (!Array.isArray(parsed)) throw new Error('formato inesperado');
+            return parsed;
+        } catch (_) {
+            throw new Error(`Resposta inválida do qBittorrent em ${getSavedQbitUrl()} (não é JSON). Verifique se o IP e a porta apontam para a Interface Web do qBittorrent.`);
+        }
     }
 
     async function qbitTestConnection() {
@@ -2452,7 +2489,7 @@
         }
     }
 
-    async function qbitAddTorrentBlob(arrayBuffer, fileName, savePath, category, downloadPath = '', tags = '') {
+    async function qbitAddTorrentBlob(arrayBuffer, fileName, savePath, category, downloadPath = '', tags = '', preserveAutoTMM = false) {
         const bytes = new Uint8Array(arrayBuffer);
         // Todo arquivo .torrent válido (bencoded dict) começa com 0x64 ('d')
         if (!bytes.length || bytes[0] !== 0x64) {
@@ -2465,6 +2502,8 @@
             form.append('autoTMM', 'false');
             form.append('useDownloadPath', 'true');
             form.append('downloadPath', downloadPath);
+        } else if (savePath && !preserveAutoTMM) {
+            form.append('autoTMM', 'false');
         }
         if (savePath) form.append('savepath', savePath);
         if (category) form.append('category', category);
@@ -2600,11 +2639,17 @@
             }
         }
 
-        // Passo 3: fallback por tamanho (±2%) + tokens do título/ano (somente se der EXATAMENTE 1 resultado)
+        // Passo 3: fallback por tamanho (±2%) + tokens do título/ano (ou temporada em séries) — somente se der EXATAMENTE 1 resultado
         if (expectedBytes) {
-            const rawTitleParts = String(entry.title || '').split(/[\[\]]/).map((s) => s.trim()).filter(Boolean);
-            const titleVariants = rawTitleParts.length ? rawTitleParts : [String(entry.title || '')];
+            const baseTitleOnly = String(entry.title || '').split('—')[0].trim();
+            const rawTitleParts = baseTitleOnly.split(/[\[\]]/).map((s) => s.trim()).filter(Boolean);
+            const titleVariants = rawTitleParts.length ? rawTitleParts : [baseTitleOnly];
             const yearStr = String(entry.year || '').trim();
+            const isSeries = !!entry.isSeries;
+            const seasonNum = entry.seasonNum || null;
+            const seasonRegex = seasonNum
+                ? new RegExp(`(?:\\bs0?${seasonNum}(?:e\\d+)?\\b|\\b(?:season|temporada)\\s*0?${seasonNum}\\b|\\b0?${seasonNum}[aª]?\\s*temporada\\b)`, 'i')
+                : null;
 
             const fallbackMatches = qbitTorrents.filter((t) => {
                 if (!guardNotBest(t)) return false;
@@ -2615,8 +2660,11 @@
                     const toks = extractTitleTokens(variant);
                     return toks.length > 0 && toks.every((tok) => normName.includes(tok));
                 });
-                const yearHit = !yearStr || normName.includes(yearStr);
-                return titleHit && yearHit;
+                if (!titleHit) return false;
+                if (isSeries) {
+                    return !seasonRegex || seasonRegex.test(normName);
+                }
+                return !yearStr || normName.includes(yearStr);
             });
 
             if (fallbackMatches.length === 1) return { match: fallbackMatches[0] };
@@ -2633,18 +2681,24 @@
         };
     }
 
-    function showSwapConfirmModal({ entry, oldTorrent, batchIndex, batchTotal }) {
+    function showSwapConfirmModal({ entry, oldTorrent, tags = '', batchIndex, batchTotal }) {
         return new Promise((resolve) => {
             const existing = document.getElementById('bjs-swap-modal-backdrop');
             if (existing) existing.remove();
 
             const b = entry.best;
-            const oldSizeGiB = ((oldTorrent.total_size || oldTorrent.size || 0) / 1073741824).toFixed(2).replace('.', ',');
+            const oldSizeNum = (oldTorrent.total_size || oldTorrent.size || 0) / 1073741824;
+            const oldSizeGiB = oldSizeNum.toFixed(2).replace('.', ',');
             const oldPct = ((oldTorrent.progress || 0) * 100).toFixed(1).replace('.', ',');
-            const savePath = oldTorrent.save_path || CONFIG.QBIT_DEFAULT_SAVE_PATH;
+            const defaultSavePath = entry.isSeries ? CONFIG.QBIT_DEFAULT_SERIES_SAVE_PATH : CONFIG.QBIT_DEFAULT_SAVE_PATH;
+            const savePath = oldTorrent.save_path || defaultSavePath;
             const category = oldTorrent.category || '(sem categoria)';
             const bestBr = b.videoBitrateMbps != null ? `${b.videoBitrateMbps.toFixed(1)} Mbps` : '?';
             const batchBadge = batchTotal > 1 ? `<span class="bjs-modal-batch">${batchIndex} de ${batchTotal}</span>` : '';
+            const baseGiB = oldSizeNum > 0 ? oldSizeNum : entry.current?.sizeGiB;
+            const diffFmt = (b.sizeGiB != null && baseGiB != null) ? formatGiBDiff(b.sizeGiB - baseGiB) : null;
+            const diffLine = diffFmt ? ` • Dif. HD: <strong class="${diffFmt.cls}">${diffFmt.text}</strong>` : '';
+            const tagsLine = tags ? `<br>Etiquetas: <strong>${escapeHtml(tags.split(',').join(', '))}</strong>` : '';
 
             const backdrop = document.createElement('div');
             backdrop.id = 'bjs-swap-modal-backdrop';
@@ -2670,10 +2724,10 @@
                         <div style="margin-top:3px;">
                             #${escapeHtml(b.torrentId)} — <strong>${escapeHtml(b.source || '—')}</strong> • <strong>${escapeHtml(b.sizeText || '—')}</strong>
                             • ${escapeHtml(b.codec || '?')} ${escapeHtml(bestBr)}
-                            • ${b.seeders ?? '?'} seed(s) • Score: <strong>${b.score ?? '?'}</strong>
+                            • ${b.seeders ?? '?'} seed(s) • Score: <strong>${b.score ?? '?'}</strong>${diffLine}
                         </div>
                         <div class="bjs-cell-sub" style="color:#d0d7de;">
-                            Será salvo em: <strong>${escapeHtml(savePath)}</strong>${oldTorrent.category ? ` (categoria: <strong>${escapeHtml(oldTorrent.category)}</strong>)` : ''}
+                            Será salvo em: <strong>${escapeHtml(savePath)}</strong>${oldTorrent.category ? ` (categoria: <strong>${escapeHtml(oldTorrent.category)}</strong>)` : ''}${tagsLine}
                         </div>
                     </div>
                     <label class="bjs-modal-del-warn">
@@ -2723,9 +2777,15 @@
         }
 
         const oldTorrent = found.match;
+        const tags = buildQbitTags({
+            codec: entry.best.codec,
+            source: entry.best.source,
+            resolution: entry.best.resolution || '1080p',
+        });
         const choice = await showSwapConfirmModal({
             entry,
             oldTorrent,
+            tags,
             batchIndex: batchInfo.index,
             batchTotal: batchInfo.total,
         });
@@ -2740,17 +2800,14 @@
         const buf = await dlRes.arrayBuffer();
 
         // 2. Adiciona o NOVO torrent primeiro (só remove o antigo se a adição for confirmada)
-        const savePath = oldTorrent.save_path || CONFIG.QBIT_DEFAULT_SAVE_PATH;
+        const defaultSavePath = entry.isSeries ? CONFIG.QBIT_DEFAULT_SERIES_SAVE_PATH : CONFIG.QBIT_DEFAULT_SAVE_PATH;
+        const savePath = oldTorrent.save_path || defaultSavePath;
         const category = oldTorrent.category || '';
+        const preserveAutoTMM = !!(category && oldTorrent.auto_tmm === true);
         const newFileName = `bjshare-${entry.best.torrentId}.torrent`;
-        const tags = buildQbitTags({
-            codec: entry.best.codec,
-            source: entry.best.source,
-            resolution: '1080p',
-        });
         let addResult;
         try {
-            addResult = await qbitAddTorrentBlob(buf, newFileName, savePath, category, '', tags);
+            addResult = await qbitAddTorrentBlob(buf, newFileName, savePath, category, '', tags, preserveAutoTMM);
         } catch (err) {
             throw new Error(`${err.message} O torrent antigo NÃO foi removido.`);
         }
@@ -2763,6 +2820,8 @@
 
         // 3. Remove o torrent antigo do qBittorrent (e do HD se o usuário deixou marcado)
         await qbitDeleteTorrent(oldTorrent.hash, choice.deleteFiles);
+        const removedIdx = qbitTorrents.findIndex((t) => t.hash === oldTorrent.hash);
+        if (removedIdx !== -1) qbitTorrents.splice(removedIdx, 1);
 
         // 4. Atualiza estado local e cache (somente quando veio do Auditor)
         entry.swapped = true;
@@ -2886,6 +2945,7 @@
         }
 
         function statusBadge(entry) {
+            if (entry.swapped) return `<span class="bjs-badge good">✅ Trocado</span>`;
             if (entry.status === 'upgrade') return `<span class="bjs-badge warn">🔄 Vale trocar</span>`;
             if (entry.status === 'minor_upgrade') return `<span class="bjs-badge muted">💡 Upgrade leve</span>`;
             if (entry.status === 'out_of_spec') return `<span class="bjs-badge warn">⚠️ Fora do padrão</span>`;
@@ -2903,19 +2963,20 @@
             }
 
             const counts = {
-                upgrade: currentEntries.filter((e) => e.status === 'upgrade').length,
-                minor_upgrade: currentEntries.filter((e) => e.status === 'minor_upgrade').length,
-                out_of_spec: currentEntries.filter((e) => e.status === 'out_of_spec').length,
-                ok: currentEntries.filter((e) => e.status === 'ok').length,
+                upgrade: currentEntries.filter((e) => !e.swapped && e.status === 'upgrade').length,
+                minor_upgrade: currentEntries.filter((e) => !e.swapped && e.status === 'minor_upgrade').length,
+                out_of_spec: currentEntries.filter((e) => !e.swapped && e.status === 'out_of_spec').length,
+                ok: currentEntries.filter((e) => !e.swapped && e.status === 'ok').length,
+                swapped: currentEntries.filter((e) => !!e.swapped).length,
                 all: currentEntries.length,
             };
             counts.attention = counts.upgrade + counts.out_of_spec;
 
-            // Impacto total no HD apenas para os filmes em atenção (Vale trocar + Fora do padrão)
+            // Impacto total no HD apenas para os filmes pendentes em atenção (Vale trocar + Fora do padrão)
             let totalDiff = 0;
             let diffCount = 0;
             for (const e of currentEntries) {
-                if ((e.status === 'upgrade' || e.status === 'out_of_spec') && e.current?.sizeGiB != null && e.best?.sizeGiB != null) {
+                if (!e.swapped && (e.status === 'upgrade' || e.status === 'out_of_spec') && e.current?.sizeGiB != null && e.best?.sizeGiB != null) {
                     totalDiff += (e.best.sizeGiB - e.current.sizeGiB);
                     diffCount++;
                 }
@@ -2926,9 +2987,10 @@
                 : '';
 
             const filtered = currentEntries.filter((e) => {
-                if (activeFilter === 'attention') return e.status === 'upgrade' || e.status === 'out_of_spec';
+                if (activeFilter === 'swapped') return !!e.swapped;
+                if (activeFilter === 'attention') return !e.swapped && (e.status === 'upgrade' || e.status === 'out_of_spec');
                 if (activeFilter === 'all') return true;
-                return e.status === activeFilter;
+                return !e.swapped && e.status === activeFilter;
             });
 
             // Ordena: upgrade primeiro (maior ganho de score), depois out_of_spec, depois minor_upgrade, depois resto
@@ -2954,6 +3016,7 @@
                     ${pill('out_of_spec', `⚠️ Fora do padrão (${counts.out_of_spec})`)}
                     ${pill('minor_upgrade', `💡 Upgrade leve (${counts.minor_upgrade})`)}
                     ${pill('ok', `✅ Já é o melhor (${counts.ok})`)}
+                    ${counts.swapped > 0 ? pill('swapped', `✅ Trocados (${counts.swapped})`) : ''}
                     ${pill('all', `Todos (${counts.all})`)}
                     ${hdLabel}
                 </div>
@@ -2984,9 +3047,9 @@
                 for (const e of filtered) {
                     const c = e.current || {};
                     const b = e.best || null;
-                    const diffInfo = (c.sizeGiB != null && b?.sizeGiB != null)
-                        ? formatGiBDiff(b.sizeGiB - c.sizeGiB)
-                        : { text: '—', cls: '' };
+                    const diffVal = (c.sizeGiB != null && b?.sizeGiB != null) ? (b.sizeGiB - c.sizeGiB) : null;
+                    const diffInfo = diffVal !== null ? formatGiBDiff(diffVal) : { text: '—', cls: '' };
+                    const swapVariant = diffVal === null ? 'neutral' : (diffVal < -0.05 ? 'save' : (diffVal > 0.05 ? 'cost' : 'neutral'));
 
                     const copyBtn = c.fileName
                         ? `<button class="bjs-copy-btn" data-copy="${escapeHtml(c.fileName)}" title="Copiar nome do arquivo: ${escapeHtml(c.fileName)}">📋</button>`
@@ -3023,7 +3086,7 @@
                     const actionsHtml = e.swapped
                         ? `<span class="bjs-badge good">✅ Trocado</span>`
                         : (canSwap
-                            ? `<button class="bjs-swap-btn" data-gid="${e.groupId}" title="Trocar no qBittorrent (com confirmação)">🔄 Trocar</button>
+                            ? `<button class="bjs-swap-btn ${swapVariant}" data-gid="${e.groupId}" title="Trocar no qBittorrent (com confirmação)">🔄 Trocar</button>
                                <a class="bjs-dl-btn" href="${escapeHtml(b.downloadUrl)}" title="Baixar melhor .torrent (#${b.torrentId})">⬇ .torrent</a>`
                             : '');
 
@@ -3289,10 +3352,19 @@
             renderResults();
         });
 
-        // Carrega automaticamente resultados já salvos no localStorage ao abrir/recarregar a aba
+        // Carrega automaticamente resultados já salvos no localStorage ao abrir/recarregar a aba (deduplicando por filme)
         const initialCache = loadAuditCache();
-        const cachedList = Object.values(initialCache)
-            .filter((e) => e && e.groupId && (!e.listType || e.listType === listType) && (Date.now() - (e.ts || 0) < CONFIG.AUDIT_CACHE_TTL_MS));
+        const dedupByGroup = new Map();
+        for (const e of Object.values(initialCache)) {
+            if (!e || !e.groupId) continue;
+            if (e.listType && e.listType !== listType) continue;
+            if (Date.now() - (e.ts || 0) >= CONFIG.AUDIT_CACHE_TTL_MS) continue;
+            const prev = dedupByGroup.get(e.groupId);
+            if (!prev || (e.ts || 0) >= (prev.ts || 0)) {
+                dedupByGroup.set(e.groupId, e);
+            }
+        }
+        const cachedList = Array.from(dedupByGroup.values());
         if (cachedList.length) {
             currentEntries = cachedList;
             progWrap.style.display = 'block';
@@ -3314,7 +3386,7 @@
             initAuditMode(type);
             return;
         }
-        if (params.has('id')) {
+        if (params.has('id') || params.has('torrentid')) {
             initMoviePageMode();
         }
     }
